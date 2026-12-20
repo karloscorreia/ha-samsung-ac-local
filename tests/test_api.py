@@ -6,6 +6,7 @@ status polling, post validation, connection management, and token validation.
 All tests are pure unit tests - no Home Assistant fixtures required.
 """
 
+import logging
 import struct
 from unittest.mock import MagicMock, patch
 
@@ -1617,3 +1618,302 @@ class TestCompatFixes:
             ),
         ):
             assert client.set_hvac_mode(HvacMode.HEAT) is False
+
+
+class TestCoapRetransmission:
+    """Tests for CoAP CON retransmission and quieter transient logging."""
+
+    def _make_connected_client(self) -> SamsungACClient:
+        client = SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY)
+        client._conn = MagicMock()
+        client._sock = MagicMock()
+        return client
+
+    @patch("custom_components.samsung_ac_local.api.select.select")
+    def test_request_retransmits_same_con_message_on_timeout(
+        self, mock_select: MagicMock
+    ) -> None:
+        """A timed-out CON request is retransmitted with identical MID and token."""
+        client = self._make_connected_client()
+        sock = client._sock
+        conn = client._conn
+
+        response = bytes([0x61, (2 << 5) | 5, 0x00, 0x01, 0x01])
+        response += b"\xff" + cbor2.dumps({"power": "On"})
+        conn.recv.return_value = response  # type: ignore[union-attr]
+
+        wait_results = iter([([], [], []), ([sock], [], [])])
+
+        def select_side_effect(_r: list, _w: list, _x: list, timeout: float) -> tuple:
+            if timeout == 0:
+                return ([], [], [])
+            return next(wait_results)
+
+        mock_select.side_effect = select_side_effect
+
+        code, data = client._request_locked(COAP_GET, "power/vs/0")
+
+        assert code == "2.05"
+        assert data == {"power": "On"}
+        assert conn.send.call_count == 2  # type: ignore[union-attr]
+        first_sent = conn.send.call_args_list[0].args[0]  # type: ignore[union-attr]
+        second_sent = conn.send.call_args_list[1].args[0]  # type: ignore[union-attr]
+        assert first_sent == second_sent
+
+    @patch("custom_components.samsung_ac_local.api.select.select")
+    def test_request_stops_retransmitting_after_matching_empty_ack(
+        self, mock_select: MagicMock
+    ) -> None:
+        """A matching empty ACK stops retransmitting while waiting for reply."""
+        client = self._make_connected_client()
+        sock = client._sock
+        conn = client._conn
+
+        empty_ack = bytes([0x60, 0x00, 0x00, 0x01])
+        con_reply = bytes([0x41, (2 << 5) | 5, 0x12, 0x34, 0x01])
+        con_reply += b"\xff" + cbor2.dumps({"power": "On"})
+        conn.recv.side_effect = [empty_ack, con_reply]  # type: ignore[union-attr]
+
+        wait_results = iter([([sock], [], []), ([], [], []), ([sock], [], [])])
+
+        def select_side_effect(_r: list, _w: list, _x: list, timeout: float) -> tuple:
+            if timeout == 0:
+                return ([], [], [])
+            return next(wait_results)
+
+        mock_select.side_effect = select_side_effect
+
+        code, data = client._request_locked(COAP_GET, "power/vs/0")
+
+        assert code == "2.05"
+        assert data == {"power": "On"}
+        sent_frames = [
+            call.args[0]
+            for call in conn.send.call_args_list  # type: ignore[union-attr]
+        ]
+        # Only the initial CON request and the ACK for the separate CON reply
+        assert len(sent_frames) == 2
+        assert sent_frames[1] == bytes([0x60, 0x00, 0x12, 0x34])
+        assert sent_frames[0] != sent_frames[1]
+
+    @patch("custom_components.samsung_ac_local.api.select.select")
+    def test_stale_empty_ack_does_not_suppress_retransmit(
+        self, mock_select: MagicMock
+    ) -> None:
+        """An empty ACK with a different MID does not suppress retransmission."""
+        client = self._make_connected_client()
+        client._mid = 5  # Next request will use MID 6 (token 0x06)
+        sock = client._sock
+        conn = client._conn
+
+        stale_ack = bytes([0x60, 0x00, 0x00, 0x05])
+        response = bytes([0x61, (2 << 5) | 5, 0x00, 0x06, 0x06])
+        response += b"\xff" + cbor2.dumps({"power": "On"})
+        conn.recv.side_effect = [stale_ack, response]  # type: ignore[union-attr]
+
+        wait_results = iter([([sock], [], []), ([], [], []), ([sock], [], [])])
+
+        def select_side_effect(_r: list, _w: list, _x: list, timeout: float) -> tuple:
+            if timeout == 0:
+                return ([], [], [])
+            return next(wait_results)
+
+        mock_select.side_effect = select_side_effect
+
+        code, data = client._request_locked(COAP_GET, "power/vs/0")
+
+        assert code == "2.05"
+        assert data == {"power": "On"}
+        assert conn.send.call_count == 2  # type: ignore[union-attr]
+        first_sent = conn.send.call_args_list[0].args[0]  # type: ignore[union-attr]
+        second_sent = conn.send.call_args_list[1].args[0]  # type: ignore[union-attr]
+        assert first_sent == second_sent
+
+    @patch("custom_components.samsung_ac_local.api.select.select")
+    def test_get_timeout_and_reconnect_log_at_debug_not_warning(
+        self, mock_select: MagicMock, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Transient GET failures and timeout reconnects log at DEBUG, not WARNING."""
+        api_logger = "custom_components.samsung_ac_local"
+
+        # 1. _get() on SamsungACRequestError
+        client = SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY)
+        with (
+            caplog.at_level(logging.WARNING, logger=api_logger),
+            patch.object(
+                client,
+                "_request_locked",
+                side_effect=SamsungACRequestError("No response within 6s"),
+            ),
+        ):
+            assert client._get(Resource.POWER) is None
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+        caplog.clear()
+        with (
+            caplog.at_level(logging.DEBUG, logger=api_logger),
+            patch.object(
+                client,
+                "_request_locked",
+                side_effect=SamsungACRequestError("No response within 6s"),
+            ),
+        ):
+            assert client._get(Resource.POWER) is None
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+        assert any(
+            r.levelno == logging.DEBUG and "GET power/vs/0 failed:" in r.message
+            for r in caplog.records
+        )
+
+        # 2. _request_locked() timeout-triggered reconnect
+        def run_timeout_reconnect() -> None:
+            conn_client = self._make_connected_client()
+            conn_client._consecutive_timeouts = (
+                conn_client._timeout_reconnect_threshold - 1
+            )
+            new_conn = MagicMock()
+            new_sock = MagicMock()
+            reply = bytes([0x61, (2 << 5) | 5, 0x00, 0x02, 0x02])
+            reply += b"\xff" + cbor2.dumps({"ok": True})
+            new_conn.recv.return_value = reply
+
+            def select_side_effect(
+                r: list, _w: list, _x: list, timeout: float
+            ) -> tuple:
+                if timeout == 0:
+                    return ([], [], [])
+                if conn_client._conn is new_conn:
+                    return (r, [], [])
+                return ([], [], [])
+
+            mock_select.side_effect = select_side_effect
+
+            def do_connect() -> None:
+                conn_client._conn = new_conn
+                conn_client._sock = new_sock
+
+            with patch.object(conn_client, "_connect_locked", side_effect=do_connect):
+                code, _ = conn_client._request_locked(COAP_GET, "mode/vs/0")
+                assert code == "2.05"
+
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger=api_logger):
+            run_timeout_reconnect()
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+        caplog.clear()
+        with caplog.at_level(logging.DEBUG, logger=api_logger):
+            run_timeout_reconnect()
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+        assert any(
+            r.levelno == logging.DEBUG and "consecutive timeouts" in r.message
+            for r in caplog.records
+        )
+
+
+class TestPartialPollRetention:
+    """Tests for resource-scoped value retention on partial status polls."""
+
+    def _run_poll(
+        self,
+        responses: dict[Resource, dict],
+        timed_out: set[Resource],
+        previous: ACStatus | None,
+    ) -> tuple[SamsungACClient, ACStatus]:
+        client = SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY)
+        path_to_resource = {r.value: r for r in Resource}
+
+        def fake_request_locked(
+            _method: int, path: str, _payload: dict | None = None
+        ) -> tuple[str | None, dict | None]:
+            resource = path_to_resource[path]
+            if resource in timed_out:
+                msg = "No response within 6s"
+                raise SamsungACRequestError(msg)
+            client._response_count += 1
+            if resource in responses:
+                return "2.05", responses[resource]
+            return "4.04", None
+
+        with patch.object(client, "_request_locked", side_effect=fake_request_locked):
+            status = client.get_status(previous=previous)
+        return client, status
+
+    def test_get_status_retains_previous_value_for_timed_out_resource(self) -> None:
+        """Timed-out resources retain previous values; succeeded ones update."""
+        previous = ACStatus(
+            power=Power.ON,
+            hvac_mode=HvacMode.HEAT,
+            energy_wh=1234,
+            supported_modes=[HvacMode.HEAT],
+            alarms=[{"code": "E1"}],
+        )
+        _, status = self._run_poll(
+            responses={
+                Resource.POWER: {f"{SAMSUNG_PREFIX}power": "On"},
+                Resource.MODE: {
+                    "workingMode": "Cool",
+                    f"{SAMSUNG_PREFIX}supportedModes": ["Cool", "Heat"],
+                },
+                Resource.ALARMS: {f"{SAMSUNG_PREFIX}items": []},
+            },
+            timed_out={Resource.ENERGY},
+            previous=previous,
+        )
+
+        assert status.energy_wh == 1234
+        assert status.alarms == []
+        assert status.hvac_mode == HvacMode.COOL
+        assert status.supported_modes == [HvacMode.COOL, HvacMode.HEAT]
+
+    def test_get_status_copies_lists_from_previous_without_aliasing(self) -> None:
+        """Restored list fields are shallow-copied so mutation does not alias."""
+        previous = ACStatus(supported_modes=[HvacMode.HEAT, HvacMode.COOL])
+        _, status = self._run_poll(
+            responses={Resource.POWER: {f"{SAMSUNG_PREFIX}power": "On"}},
+            timed_out={Resource.MODE},
+            previous=previous,
+        )
+
+        assert status.supported_modes == [HvacMode.HEAT, HvacMode.COOL]
+        status.supported_modes.append(HvacMode.AUTO)
+        assert previous.supported_modes == [HvacMode.HEAT, HvacMode.COOL]
+
+    def test_get_status_uses_desired_temperature_fallback_over_previous(self) -> None:
+        """TEMPERATURE_DESIRED fallback takes precedence over previous target temp."""
+        previous = ACStatus(
+            target_temperature=19.0,
+            temperature_step=1.0,
+            temperature_min=16.0,
+            temperature_max=30.0,
+        )
+        _, status = self._run_poll(
+            responses={
+                Resource.POWER: {f"{SAMSUNG_PREFIX}power": "On"},
+                Resource.TEMPERATURE_DESIRED: {"temperature": "21.5"},
+            },
+            timed_out={Resource.TEMPERATURES},
+            previous=previous,
+        )
+
+        assert status.target_temperature == 21.5
+        assert status.temperature_min == 16.0
+        assert status.temperature_max == 30.0
+
+    def test_get_status_still_raises_on_total_failure_with_previous(self) -> None:
+        """Zero CoAP responses still disconnect and raise even with previous."""
+        client = SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY)
+        previous = ACStatus(power=Power.ON, energy_wh=1234)
+
+        with (
+            patch.object(
+                client,
+                "_request_locked",
+                side_effect=SamsungACRequestError("No response within 6s"),
+            ),
+            patch.object(client, "disconnect") as mock_disconnect,
+            pytest.raises(SamsungACRequestError),
+        ):
+            client.get_status(previous=previous)
+
+        mock_disconnect.assert_called_once()
