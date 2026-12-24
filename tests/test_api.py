@@ -1586,6 +1586,45 @@ class TestCompatFixes:
         assert status.current_temperature == 18.0
         assert status.target_temperature == 12.0
 
+    def test_poll_temperatures_falls_back_to_temperatures_current(self) -> None:
+        """Room temperature comes from temperatures/vs/0 when current/0 is 4.04."""
+        client = SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY)
+        responses = {
+            Resource.TEMPERATURE_CURRENT: None,
+            Resource.TEMPERATURES: {
+                f"{SAMSUNG_PREFIX}items": [
+                    {
+                        f"{SAMSUNG_PREFIX}current": "28.5",
+                        f"{SAMSUNG_PREFIX}desired": "23.0",
+                    },
+                ],
+            },
+        }
+        status = ACStatus()
+        with patch.object(client, "_get", side_effect=responses.get):
+            client._poll_temperatures(status)
+        assert status.current_temperature == 28.5
+        assert status.target_temperature == 23.0
+
+    def test_poll_temperatures_prefers_temperature_current(self) -> None:
+        """temperature/current/0 wins over the temperatures/vs/0 current field."""
+        client = SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY)
+        responses = {
+            Resource.TEMPERATURE_CURRENT: {"temperature": "24.5"},
+            Resource.TEMPERATURES: {
+                f"{SAMSUNG_PREFIX}items": [
+                    {
+                        f"{SAMSUNG_PREFIX}current": "28.5",
+                        f"{SAMSUNG_PREFIX}desired": "23.0",
+                    },
+                ],
+            },
+        }
+        status = ACStatus()
+        with patch.object(client, "_get", side_effect=responses.get):
+            client._poll_temperatures(status)
+        assert status.current_temperature == 24.5
+
     def test_get_skips_404_resources_until_cleared(self) -> None:
         client = SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY)
         with patch.object(
