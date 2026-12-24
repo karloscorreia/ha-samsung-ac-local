@@ -144,6 +144,7 @@ _RESOURCE_FIELDS: dict[Resource, tuple[str, ...]] = {
         "temperature_max",
     ),
     Resource.TEMPERATURES: (
+        "current_temperature",
         "target_temperature",
         "temperature_min",
         "temperature_max",
@@ -188,7 +189,8 @@ def _restore_failed_fields(
                 if not missing_target:
                     continue
             elif (
-                field_name in ("temperature_min", "temperature_max")
+                field_name
+                in ("current_temperature", "temperature_min", "temperature_max")
                 and getattr(status, field_name) is not None
             ):
                 continue
@@ -1235,6 +1237,13 @@ class SamsungACClient:
             if isinstance(items, list) and items:
                 item = items[0]
                 status.target_temperature = _to_float(_samsung_val(item, "desired"))
+
+                # Some units (e.g. ASA-WW-TP1-24-PACCOM) answer 4.04 on
+                # temperature/current/0 and report the room temperature here.
+                if status.current_temperature is None:
+                    status.current_temperature = _to_float(
+                        _samsung_val(item, "current")
+                    )
 
                 if status.temperature_min is None:
                     status.temperature_min = _to_float(_samsung_val(item, "minimum"))
